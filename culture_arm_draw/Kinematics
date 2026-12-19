@@ -1,0 +1,199 @@
+"""
+Inverse-kinematics path planner for the Culture Arm.
+
+Turns a detected contour (pixels) into a list of joint angles
+(base, shoulder, elbow, wrist) so the arm can draw the ACTUAL outline
+instead of replaying a stored shape.
+
+Pipeline:  contour (px) -> paper coordinates (mm) -> simplified, densified
+           path -> 2-link IK per point -> servo angles (degrees)
+
+Geometry assumed (side view, paper flat in front of the robot):
+
+    shoulder axis  o----L1----o elbow axis
+        |                      \\
+        H                       L2
+        |                        \\
+    ----+------------ paper -----  o wrist axis
+                                   |  L3 (pen kept vertical)
+                                   v  pen tip on paper
+
+The wrist servo is driven so the pen stays vertical, so the pen translates
+over the paper instead of swinging in an arc.
+
+!!  EVERY NUMBER IN THE "CALIBRATION" SECTION MUST BE CHECKED ON THE REAL ARM
+!!  BEFORE IK_CALIBRATED IS SET TO True.  Until then draw_ik.py will only do
+!!  a dry run (plot + print) and will not move the robot.
+"""
+
+import logging
+import math
+
+import cv2
+import numpy as np
+
+logger = logging.getLogger(__name__)
+
+# ----------------------------------------------------------------------
+# CALIBRATION  (millimetres / degrees)  -- measure these on your arm
+# ----------------------------------------------------------------------
+L1 = 65.0   # shoulder axis -> elbow axis
+L2 = 65.0   # elbow axis    -> wrist axis
+L3 = 82.0   # wrist axis    -> pen tip, with the pen held vertical
+H = 100.0   # shoulder axis height above the paper
+
+# Paper frame: origin under the base axis, +x straight ahead of the robot,
+# +y to the robot's left.  The drawing is centred at this point.
+DRAW_CENTER_FWD = 100.0   # mm ahead of the base axis
+DRAW_CENTER_LAT = 0.0     # mm sideways (0 = straight ahead)
+DRAW_SIZE_MM = 40.0       # the contour's longest side is scaled to this
+
+# Image orientation.  Flip a sign if the dry-run plot comes out mirrored or
+# upside down relative to the real paper.  (vision.py mirrors the camera
+# image left-right, so you may need LATERAL_SIGN = -1.)
+FORWARD_SIGN = 1    # +1: top of the image is away from the robot
+LATERAL_SIGN = 1    # +1: right of the image is the robot's left
+
+# Servo mapping:  servo_angle = ZERO + SIGN * geometric_angle
+#   base      geometric 0 = straight ahead
+#   shoulder  geometric 0 = horizontal, positive = up
+#   elbow     geometric 0 = straight in line with the shoulder link
+#   wrist     geometric 0 = straight in line with the forearm
+SERVO_ZERO = {"base": 90.0, "shoulder": 90.0, "elbow": 45.0, "wrist": 90.0}
+SERVO_SIGN = {"base": 1, "shoulder": 1, "elbow": -1, "wrist": 1}
+
+# +1 / -1 picks which way the elbow bends (the wrong one gives the "cobra" pose).
+ELBOW_BRANCH = -1
+
+# Hard limits the planner will refuse to exceed (matches visualize.py).
+SERVO_MIN = 10.0
+SERVO_MAX = 180.0
+
+# Path quality
+SIMPLIFY_FRACTION = 0.008  # polygon tolerance as a fraction of the perimeter
+STEP_MM = 3.0              # max distance between consecutive MOVEJ points
+
+# Set True ONLY after the geometry and servo mapping above are verified.
+IK_CALIBRATED = False
+# ----------------------------------------------------------------------
+
+
+class PathError(Exception):
+    """Raised when part of the drawing is outside the arm's reach or limits."""
+
+
+def contour_to_paper(contour):
+    """Scale and centre pixel contour points into paper millimetres."""
+    pts = np.asarray(contour, dtype=np.float64)
+    mins, maxs = pts.min(axis=0), pts.max(axis=0)
+    centre = (mins + maxs) / 2.0
+    longest = max(maxs - mins)
+    if longest <= 0:
+        raise PathError("Contour has no size.")
+    scale = DRAW_SIZE_MM / longest
+
+    u = (pts[:, 0] - centre[0]) * scale        # image right
+    v = (pts[:, 1] - centre[1]) * scale        # image down
+    fwd = DRAW_CENTER_FWD + FORWARD_SIGN * (-v)
+    lat = DRAW_CENTER_LAT + LATERAL_SIGN * u
+    return np.column_stack([fwd, lat])
+
+
+def simplify_and_densify(paper_pts):
+    """Keep the corners, then add points along every edge (closed loop)."""
+    pts = np.asarray(paper_pts, dtype=np.float32).reshape(-1, 1, 2)
+    perimeter = cv2.arcLength(pts, True)
+    poly = cv2.approxPolyDP(pts, SIMPLIFY_FRACTION * perimeter, True)
+    poly = poly.reshape(-1, 2).astype(np.float64)
+
+    path = []
+    for a, b in zip(poly, np.roll(poly, -1, axis=0)):
+        n = max(1, math.ceil(float(np.linalg.norm(b - a)) / STEP_MM))
+        for k in range(n):
+            path.append(a + (b - a) * k / n)
+    path.append(poly[0])                       # close the loop
+    return np.array(path)
+
+
+def solve_ik(x, y):
+    """
+    Paper point (x forward, y left, mm) -> servo angles (base, shoulder,
+    elbow, wrist) in degrees.  Raises PathError if unreachable.
+    """
+    r = math.hypot(x, y)
+    base_geo = math.degrees(math.atan2(y, x))
+
+    wz = L3 - H                                # wrist height relative to shoulder
+    d2 = r * r + wz * wz
+    d = math.sqrt(d2)
+    if d > L1 + L2 or d < abs(L1 - L2):
+        raise PathError(f"({x:.1f}, {y:.1f}) mm is out of reach (distance {d:.1f} mm).")
+
+    cos_e = (d2 - L1 * L1 - L2 * L2) / (2 * L1 * L2)
+    elbow_geo = ELBOW_BRANCH * math.acos(max(-1.0, min(1.0, cos_e)))
+    shoulder_geo = math.atan2(wz, r) - math.atan2(
+        L2 * math.sin(elbow_geo), L1 + L2 * math.cos(elbow_geo))
+    shoulder_geo = math.degrees(shoulder_geo)
+    elbow_geo = math.degrees(elbow_geo)
+    wrist_geo = -90.0 - shoulder_geo - elbow_geo   # keeps the pen vertical
+
+    geo = {"base": base_geo, "shoulder": shoulder_geo,
+           "elbow": elbow_geo, "wrist": wrist_geo}
+    servo = {k: SERVO_ZERO[k] + SERVO_SIGN[k] * geo[k] for k in geo}
+    for name, val in servo.items():
+        if not SERVO_MIN <= val <= SERVO_MAX:
+            raise PathError(
+                f"{name} servo would need {val:.1f} deg at ({x:.1f}, {y:.1f}) mm "
+                f"(limits {SERVO_MIN:.0f}-{SERVO_MAX:.0f}).")
+    return (servo["base"], servo["shoulder"], servo["elbow"], servo["wrist"])
+
+
+def forward_xy(base, shoulder, elbow, wrist):
+    """Servo angles -> paper point (x, y, pen_height).  Used for checking."""
+    g = {k: (v - SERVO_ZERO[k]) * SERVO_SIGN[k]
+         for k, v in zip(("base", "shoulder", "elbow", "wrist"),
+                         (base, shoulder, elbow, wrist))}
+    a1 = math.radians(g["shoulder"])
+    a2 = a1 + math.radians(g["elbow"])
+    a3 = a2 + math.radians(g["wrist"])
+    r = L1 * math.cos(a1) + L2 * math.cos(a2) + L3 * math.cos(a3)
+    z = H + L1 * math.sin(a1) + L2 * math.sin(a2) + L3 * math.sin(a3)
+    b = math.radians(g["base"])
+    return r * math.cos(b), r * math.sin(b), z
+
+
+def plan_drawing(contour):
+    """Contour (pixels) -> (paper_path_mm, joint_path_deg)."""
+    paper = simplify_and_densify(contour_to_paper(contour))
+    joints, problems = [], []
+    for x, y in paper:
+        try:
+            joints.append(solve_ik(x, y))
+        except PathError as exc:
+            problems.append(str(exc))
+    if problems:
+        raise PathError(
+            f"{len(problems)} of {len(paper)} points cannot be drawn. First problem: "
+            f"{problems[0]}  Try a smaller DRAW_SIZE_MM, a different "
+            f"DRAW_CENTER_FWD, or re-check the link lengths.")
+    logger.info("Planned %d points (paper path %.0f mm long).", len(joints),
+                float(np.sum(np.linalg.norm(np.diff(paper, axis=0), axis=1))))
+    return paper, np.array(joints)
+
+
+def joint_path_to_commands(joints, decimals=0):
+    """Joint angles -> the serial command list for the firmware."""
+    def fmt(v):
+        return str(int(round(v))) if decimals == 0 else f"{v:.{decimals}f}"
+    moves = [f"MOVEJ {' '.join(fmt(a) for a in j)}" for j in joints]
+    return ["PENUP", moves[0], "PENDOWN", *moves[1:], "PENUP", "HOME"]
+
+
+if __name__ == "__main__":
+    import sys
+    # python -m culture_arm_draw.kinematics X Y   -> servo angles for a paper point
+    if len(sys.argv) == 3:
+        angles = solve_ik(float(sys.argv[1]), float(sys.argv[2]))
+        print("base, shoulder, elbow, wrist =", tuple(round(a, 1) for a in angles))
+    else:
+        print("usage: python -m culture_arm_draw.kinematics X_MM Y_MM")
