@@ -1,75 +1,60 @@
-"""
-Culture Arm draw pipeline entry point.
-
-    python draw.py
-
-Capture -> detect contour -> classify shape -> look up the shape's
-predefined (calibrated) robot coordinates -> plot + print them -> ask for
-confirmation -> execute on the real robot only if confirmed.
-
-No inverse kinematics and no new coordinates are introduced here: the
-robot is driven by sending the classified shape's name as a single serial
-command (e.g. "TRIANGLE"), which the firmware already knows how to draw
-from its own calibrated, unmodified coordinates.
-"""
-
 import logging
-import sys
+import time
 
-from culture_arm_draw import classify, coordinates, serial_comm, visualize, vision
+import serial
 
-logging.basicConfig(
-    level=logging.INFO,
-    format="[%(asctime)s] %(levelname)-7s %(name)s: %(message)s",
-    datefmt="%H:%M:%S",
-)
-logger = logging.getLogger("draw")
+logger = logging.getLogger(__name__)
 
-
-def main():
-    logger.info("=== Culture Arm Draw Pipeline ===")
-
-    logger.info("Stage 1/6: Capturing image ...")
-    frame = vision.capture_image()
-
-    logger.info("Stage 2/6: Detecting contour ...")
-    contour = vision.detect_contour(frame)
-
-    logger.info("Stage 3/6: Classifying shape ...")
-    shape_name = classify.classify_shape(contour)
-    if shape_name is None:
-        logger.error("Could not classify the detected contour into a known shape. Aborting.")
-        sys.exit(1)
-    logger.info("Detected shape: %s", shape_name)
-
-    logger.info("Stage 4/6: Loading predefined robot coordinates for %s ...", shape_name)
-    robot_coords = coordinates.get_predefined_coordinates(shape_name)
-
-    logger.info("Stage 5/6: Displaying plot ...")
-    visualize.show_pipeline(contour, robot_coords, shape_name)
-
-    logger.info("Stage 6/6: Robot coordinates (base, shoulder, elbow, wrist):")
-    for i, (base, shoulder, elbow, wrist) in enumerate(robot_coords):
-        print(f"  {i}: base={base:.1f} shoulder={shoulder:.1f} elbow={elbow:.1f} wrist={wrist:.1f}")
-
-    answer = input("\nExecute drawing? (Y/N): ").strip().upper()
-    if answer != "Y":
-        logger.info("Execution cancelled by user.")
-        return
-
-    logger.info("Connecting to Arduino ...")
-    ser = serial_comm.connect()
-    try:
-        logger.info("Executing %s on the robot ...", shape_name)
-        success = serial_comm.send_shape_command(ser, shape_name)
-        if success:
-            logger.info("Drawing complete.")
-        else:
-            logger.error("Drawing did not complete successfully.")
-    finally:
-        ser.close()
-        logger.info("Serial connection closed.")
+SERIAL_PORT = "COM3"
+BAUD_RATE = 115200
+RESPONSE_TIMEOUT_S = 5.0
 
 
-if __name__ == "__main__":
-    main()
+def connect(port=SERIAL_PORT, baud=BAUD_RATE, timeout=1):
+    logger.info("Connecting to Arduino on %s @ %d ...", port, baud)
+    ser = serial.Serial(port, baud, timeout=timeout)
+    time.sleep(2)  # let the board finish its reset-on-connect
+
+    while ser.in_waiting:
+        logger.info("Arduino: %s", ser.readline().decode(errors="replace").strip())
+
+    logger.info("Connected.")
+    return ser
+
+
+def send_shape_command(ser, shape_name, response_timeout=RESPONSE_TIMEOUT_S):
+    return send_command(ser, shape_name, response_timeout)
+
+
+def send_commands(ser, commands, response_timeout=RESPONSE_TIMEOUT_S):
+    """Send commands one at a time, waiting for OK/ERR after each.
+    Stops at the first failure and returns False."""
+    for i, command in enumerate(commands, 1):
+        if not send_command(ser, command, response_timeout):
+            logger.error("Stopped at command %d/%d: %s", i, len(commands), command)
+            return False
+    return True
+
+
+def send_command(ser, command, response_timeout=RESPONSE_TIMEOUT_S):
+    cmd = f"{command}\n"
+    logger.info("Sending command: %s", command)
+    ser.write(cmd.encode())
+    ser.flush()
+
+    deadline = time.time() + response_timeout
+    while time.time() < deadline:
+        if ser.in_waiting:
+            line = ser.readline().decode(errors="replace").strip()
+            if not line:
+                continue
+            logger.info("Arduino: %s", line)
+            if line.startswith("OK"):
+                return True
+            if line.startswith("ERR"):
+                logger.error("Arduino reported error: %s", line)
+                return False
+        time.sleep(0.05)
+
+    logger.warning("No completion response from Arduino within %.1fs.", response_timeout)
+    return False
